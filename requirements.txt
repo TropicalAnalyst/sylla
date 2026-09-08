@@ -9,7 +9,7 @@ certifi==2025.12.31
 cffi==1.17.1
 charset-normalizer==3.4.2
 click==8.1.8
-cryptography==49.0.1
+cryptography==49.1.0
 dnspython==2.7.0
 dparse==0.6.4
 email-validator==2.1.0.post1
@@ -34,7 +34,7 @@ markdown-it-py==3.0.0
 MarkupSafe==3.0.2
 marshmallow==4.2.2
 mdurl==0.1.2
-nltk==3.9.4
+nltk==3.10.1
 numpy==2.2.6
 packaging==25.0
 pandas==2.3.0
