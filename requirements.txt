@@ -5,11 +5,11 @@ Authlib==1.7.2
 backports-datetime-fromisoformat==2.0.3
 blinker==1.9.0
 cachelib==0.10.2
-certifi==2025.6.15
-cffi==2.0.0
+certifi==2025.12.31
+cffi==1.17.1
 charset-normalizer==3.4.2
 click==8.1.8
-cryptography==49.0.0
+cryptography==49.0.1
 dnspython==2.7.0
 dparse==0.6.4
 email-validator==2.1.0.post1
