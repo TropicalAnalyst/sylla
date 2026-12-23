@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, Response, send_file
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, Response, send_file, g
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from datetime import datetime, timedelta
@@ -290,7 +290,7 @@ class IOC(db.Model):
     note = db.relationship('Note', backref=db.backref('iocs', lazy=True, cascade="all, delete-orphan"))
 
     def to_dict(self):
-        return {"type": self.type, "value": self.value, "tags": self.tags}
+        return {"id": self.id, "type": self.type, "value": self.value, "tags": self.tags, "note_id": self.note_id, "created_at": self.created_at.isoformat() if self.created_at else None}
 
     @staticmethod
     def is_valid_type(ioc_type):
@@ -1462,7 +1462,9 @@ class Alert(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     description = db.Column(db.Text, nullable=False)
     type = db.Column(db.String(64), nullable=True)
+    status = db.Column(db.String(20), nullable=False, default='new')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    acknowledged_at = db.Column(db.DateTime, nullable=True)
     acknowledged_by = db.Column(db.String(80), nullable=True)
 
 def get_latest_anomalies():
@@ -2078,6 +2080,9 @@ def require_api_key(f):
     def decorated(*args, **kwargs):
         # support both header and query param for flexibility
         api_key_value = request.headers.get('X-API-Key') or request.args.get('api_key')
+        authorization = request.headers.get('Authorization', '')
+        if not api_key_value and authorization.lower().startswith('bearer '):
+            api_key_value = authorization.split(' ', 1)[1].strip()
         if not api_key_value:
             return jsonify({'error': 'API key required'}), 401
         key_obj = APIKey.query.filter_by(key=api_key_value, is_active=True).first()
@@ -2203,6 +2208,355 @@ def api_note_detail(note_id):
         db.session.delete(note)
         db.session.commit()
         return jsonify({'message': 'Deleted'}), 200
+
+# ----- IOC and alert APIs / MCP --------------------------------------------
+
+def api_owner_id(api_key):
+    if api_key.created_by:
+        owner = User.query.get(api_key.created_by)
+        if owner:
+            return owner.id
+    fallback = User.query.filter_by(username='sylla').first()
+    return fallback.id if fallback else None
+
+@app.route('/api/iocs', methods=['GET', 'POST'])
+@require_api_key
+def api_iocs():
+    if request.method == 'GET':
+        query = IOC.query
+        ioc_type = request.args.get('type')
+        value = request.args.get('value')
+        tags = request.args.get('tags')
+        if ioc_type:
+            query = query.filter(IOC.type == ioc_type)
+        if value:
+            query = query.filter(IOC.value.contains(value))
+        if tags:
+            query = query.filter(IOC.tags.contains(tags))
+        page = max(1, request.args.get('page', 1, type=int))
+        per_page = min(500, max(1, request.args.get('per_page', 100, type=int)))
+        paged = query.order_by(IOC.created_at.desc()).paginate(page=page, per_page=per_page)
+        return jsonify({'items': [ioc.to_dict() for ioc in paged.items], 'total': paged.total, 'page': page, 'per_page': per_page})
+
+    data = request.get_json(silent=True) or {}
+    ioc_type = (data.get('type') or '').strip()
+    ioc_value = (data.get('value') or '').strip()
+    ioc_tags = (data.get('tags') or '').strip()
+    if not IOC.is_valid_type(ioc_type):
+        return jsonify({'error': 'Invalid IOC type'}), 400
+    if not ioc_value:
+        return jsonify({'error': 'value is required'}), 400
+
+    note = Note.query.get(data['note_id']) if data.get('note_id') is not None else None
+    if note is None:
+        owner_id = api_owner_id(g.api_key)
+        if not owner_id:
+            return jsonify({'error': 'No valid owner could be determined'}), 500
+        category = Category.query.filter_by(is_active=True).first()
+        note = Note(title='MCP/API IOCs', content='Created through Sylla API or MCP.', category=category.name if category else 'General', user_id=owner_id, keep=True)
+        db.session.add(note)
+        db.session.flush()
+    ioc = IOC(type=ioc_type, value=ioc_value, tags=ioc_tags or None, note_id=note.id)
+    db.session.add(ioc)
+    db.session.commit()
+    record_audit('api_create_ioc', f'API key {g.api_key.id} created IOC {ioc.id}')
+    return jsonify(ioc.to_dict()), 201
+
+@app.route('/api/iocs/<int:ioc_id>', methods=['GET', 'PUT', 'DELETE'])
+@require_api_key
+def api_ioc_detail(ioc_id):
+    ioc = IOC.query.get_or_404(ioc_id)
+    if request.method == 'GET':
+        return jsonify(ioc.to_dict())
+    if request.method == 'DELETE':
+        db.session.delete(ioc)
+        db.session.commit()
+        record_audit('api_delete_ioc', f'API key {g.api_key.id} deleted IOC {ioc_id}')
+        return jsonify({'message': 'IOC deleted'})
+
+    data = request.get_json(silent=True) or {}
+    ioc_type = (data.get('type') or ioc.type).strip()
+    ioc_value = (data.get('value') or ioc.value).strip()
+    if not IOC.is_valid_type(ioc_type):
+        return jsonify({'error': 'Invalid IOC type'}), 400
+    if not ioc_value:
+        return jsonify({'error': 'value is required'}), 400
+    if data.get('note_id') is not None:
+        target_note = Note.query.get(data['note_id'])
+        if not target_note:
+            return jsonify({'error': 'note_id not found'}), 404
+        ioc.note_id = target_note.id
+    ioc.type = ioc_type
+    ioc.value = ioc_value
+    if 'tags' in data:
+        ioc.tags = (data.get('tags') or '').strip() or None
+    db.session.commit()
+    record_audit('api_update_ioc', f'API key {g.api_key.id} updated IOC {ioc_id}')
+    return jsonify(ioc.to_dict())
+
+@app.route('/api/alerts', methods=['GET'])
+@require_api_key
+def api_alerts():
+    status_filter = request.args.get('status')
+    alert_type = request.args.get('type')
+    limit = min(500, max(1, request.args.get('limit', 100, type=int)))
+    offset = max(0, request.args.get('offset', 0, type=int))
+    alert_query = Alert.query
+    event_query = Event.query
+    if status_filter:
+        alert_query = alert_query.filter(Alert.status == status_filter)
+        event_query = event_query.filter(Event.status == status_filter)
+    if alert_type:
+        alert_query = alert_query.filter(Alert.type == alert_type)
+        event_query = event_query.filter(Event.event_type == alert_type)
+    items = []
+    for alert in alert_query.order_by(Alert.created_at.desc()).all():
+        items.append({'source': 'ai_alert', 'id': alert.id, 'description': alert.description, 'type': alert.type, 'status': alert.status, 'created_at': alert.created_at.isoformat() if alert.created_at else None})
+    for event in event_query.order_by(Event.created_at.desc()).all():
+        items.append({'source': 'event', 'id': event.id, 'title': event.title, 'description': event.description, 'type': event.event_type, 'status': event.status, 'created_at': event.created_at.isoformat() if event.created_at else None})
+    items.sort(key=lambda item: item.get('created_at') or '', reverse=True)
+    return jsonify({'items': items[offset:offset + limit], 'total': len(items), 'offset': offset, 'limit': limit})
+
+@app.route('/api/events', methods=['GET'])
+@require_api_key
+def api_events():
+    status_filter = request.args.get('status')
+    event_type = request.args.get('type')
+    limit = min(500, max(1, request.args.get('limit', 100, type=int)))
+    offset = max(0, request.args.get('offset', 0, type=int))
+    query = Event.query
+    if status_filter:
+        query = query.filter(Event.status == status_filter)
+    if event_type:
+        query = query.filter(Event.event_type == event_type)
+    total = query.count()
+    events = query.order_by(Event.created_at.desc()).offset(offset).limit(limit).all()
+    items = [{'id': event.id, 'title': event.title, 'description': event.description, 'event_type': event.event_type, 'status': event.status, 'related_note_id': event.related_note_id, 'created_at': event.created_at.isoformat() if event.created_at else None} for event in events]
+    return jsonify({'items': items, 'total': total, 'offset': offset, 'limit': limit})
+
+MCP_TOOLS = [
+    {'name': 'read_iocs', 'description': 'Read IOCs from Sylla.', 'inputSchema': {'type': 'object', 'properties': {'type': {'type': 'string'}, 'value': {'type': 'string'}, 'tags': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 500, 'default': 100}, 'offset': {'type': 'integer', 'minimum': 0, 'default': 0}}, 'additionalProperties': False}},
+    {'name': 'gather_iocs', 'description': 'Gather stored IOCs with their source details, optionally filtered by source note.', 'inputSchema': {'type': 'object', 'properties': {'type': {'type': 'string'}, 'value': {'type': 'string'}, 'tags': {'type': 'string'}, 'note_id': {'type': 'integer'}, 'note_title': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 500, 'default': 100}, 'offset': {'type': 'integer', 'minimum': 0, 'default': 0}}, 'additionalProperties': False}},
+    {'name': 'write_ioc', 'description': 'Create, update, or delete an IOC.', 'inputSchema': {'type': 'object', 'properties': {'action': {'type': 'string', 'enum': ['create', 'update', 'delete']}, 'ioc_id': {'type': 'integer'}, 'type': {'type': 'string'}, 'value': {'type': 'string'}, 'tags': {'type': 'string'}, 'note_id': {'type': 'integer'}}, 'required': ['action'], 'additionalProperties': False}},
+    {'name': 'push_iocs', 'description': 'Bulk-create IOCs in Sylla, associating them with the specified source note or a new MCP/API source.', 'inputSchema': {'type': 'object', 'properties': {'note_id': {'type': 'integer'}, 'iocs': {'type': 'array', 'minItems': 1, 'maxItems': 500, 'items': {'type': 'object', 'properties': {'type': {'type': 'string', 'maxLength': 32}, 'value': {'type': 'string', 'maxLength': 256}, 'tags': {'type': 'string', 'maxLength': 256}}, 'required': ['type', 'value'], 'additionalProperties': False}}}, 'required': ['iocs'], 'additionalProperties': False}},
+    {'name': 'read_alerts', 'description': 'Read AI alerts and rule-generated events.', 'inputSchema': {'type': 'object', 'properties': {'status': {'type': 'string'}, 'type': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 500, 'default': 100}, 'offset': {'type': 'integer', 'minimum': 0, 'default': 0}}, 'additionalProperties': False}},
+]
+
+def mcp_call_tool(name, arguments):
+    arguments = arguments or {}
+    if name == 'read_iocs':
+        query = IOC.query
+        if arguments.get('type'):
+            query = query.filter(IOC.type == arguments['type'])
+        if arguments.get('value'):
+            query = query.filter(IOC.value.contains(arguments['value']))
+        if arguments.get('tags'):
+            query = query.filter(IOC.tags.contains(arguments['tags']))
+        limit = min(500, max(1, arguments.get('limit', 100)))
+        offset = max(0, arguments.get('offset', 0))
+        total = query.count()
+        items = query.order_by(IOC.created_at.desc()).offset(offset).limit(limit).all()
+        return {'items': [ioc.to_dict() for ioc in items], 'total': total, 'offset': offset, 'limit': limit}
+
+    if name == 'gather_iocs':
+        query = IOC.query.join(Note).options(db.joinedload(IOC.note))
+        if arguments.get('type'):
+            query = query.filter(IOC.type == arguments['type'])
+        if arguments.get('value'):
+            query = query.filter(IOC.value.contains(arguments['value']))
+        if arguments.get('tags'):
+            query = query.filter(IOC.tags.contains(arguments['tags']))
+        if arguments.get('note_id') is not None:
+            query = query.filter(Note.id == arguments['note_id'])
+        if arguments.get('note_title'):
+            query = query.filter(Note.title.ilike(f"%{arguments['note_title']}%"))
+        limit = min(500, max(1, arguments.get('limit', 100)))
+        offset = max(0, arguments.get('offset', 0))
+        total = query.count()
+        items = query.order_by(IOC.created_at.desc()).offset(offset).limit(limit).all()
+        return {
+            'items': [
+                {**ioc.to_dict(), 'note_title': ioc.note.title, 'note_category': ioc.note.category}
+                for ioc in items
+            ],
+            'total': total,
+            'offset': offset,
+            'limit': limit
+        }
+
+    if name == 'push_iocs':
+        entries = arguments.get('iocs')
+        if not isinstance(entries, list) or not entries or len(entries) > 500:
+            raise ValueError('iocs must contain between 1 and 500 entries')
+
+        validated_entries = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError('Each IOC must be an object')
+            ioc_type = entry.get('type')
+            ioc_value = entry.get('value')
+            ioc_tags = entry.get('tags', '')
+            if not isinstance(ioc_type, str) or not IOC.is_valid_type(ioc_type.strip()):
+                raise ValueError('Invalid IOC type')
+            if not isinstance(ioc_value, str) or not ioc_value.strip():
+                raise ValueError('Each IOC requires a non-empty value')
+            if ioc_tags is not None and not isinstance(ioc_tags, str):
+                raise ValueError('IOC tags must be a string')
+            ioc_type = ioc_type.strip()
+            ioc_value = ioc_value.strip()
+            ioc_tags = (ioc_tags or '').strip()
+            if len(ioc_type) > 32 or len(ioc_value) > 256 or len(ioc_tags) > 256:
+                raise ValueError('IOC type, value, or tags exceed the maximum supported length')
+            validated_entries.append({
+                'type': ioc_type,
+                'value': ioc_value,
+                'tags': ioc_tags or None
+            })
+
+        note_id = arguments.get('note_id')
+        if note_id is not None and (not isinstance(note_id, int) or isinstance(note_id, bool)):
+            raise ValueError('note_id must be an integer')
+        note = Note.query.get(note_id) if note_id is not None else None
+        if note_id is not None and note is None:
+            raise LookupError('note_id not found')
+        if note is None:
+            owner_id = api_owner_id(g.api_key)
+            if not owner_id:
+                raise RuntimeError('No valid owner could be determined')
+            category = Category.query.filter_by(is_active=True).first()
+            note = Note(
+                title='MCP/API IOCs',
+                content='Created through Sylla MCP.',
+                category=category.name if category else 'General',
+                user_id=owner_id,
+                keep=True
+            )
+            db.session.add(note)
+            db.session.flush()
+
+        created_iocs = [
+            IOC(type=entry['type'], value=entry['value'], tags=entry['tags'], note_id=note.id)
+            for entry in validated_entries
+        ]
+        db.session.add_all(created_iocs)
+        db.session.commit()
+        record_audit('mcp_create_iocs', f'MCP/API key created {len(created_iocs)} IOCs')
+        return {
+            'created': len(created_iocs),
+            'note_id': note.id,
+            'items': [ioc.to_dict() for ioc in created_iocs]
+        }
+
+    if name == 'write_ioc':
+        action = arguments.get('action')
+        ioc_id = arguments.get('ioc_id')
+        if action in ('update', 'delete'):
+            if not ioc_id:
+                raise ValueError('ioc_id is required')
+            ioc = IOC.query.get(ioc_id)
+            if not ioc:
+                raise LookupError('IOC not found')
+            if action == 'delete':
+                db.session.delete(ioc)
+                db.session.commit()
+                record_audit('mcp_delete_ioc', f'MCP/API key deleted IOC {ioc_id}')
+                return {'deleted': True, 'id': ioc_id}
+        elif action == 'create':
+            ioc_type = (arguments.get('type') or '').strip()
+            ioc_value = (arguments.get('value') or '').strip()
+            if not IOC.is_valid_type(ioc_type):
+                raise ValueError('Invalid IOC type')
+            if not ioc_value:
+                raise ValueError('value is required')
+            note = Note.query.get(arguments['note_id']) if arguments.get('note_id') is not None else None
+            if note is None:
+                owner_id = api_owner_id(g.api_key)
+                if not owner_id:
+                    raise RuntimeError('No valid owner could be determined')
+                category = Category.query.filter_by(is_active=True).first()
+                note = Note(title='MCP/API IOCs', content='Created through Sylla MCP.', category=category.name if category else 'General', user_id=owner_id, keep=True)
+                db.session.add(note)
+                db.session.flush()
+            ioc = IOC(type=ioc_type, value=ioc_value, tags=(arguments.get('tags') or '').strip() or None, note_id=note.id)
+            db.session.add(ioc)
+            db.session.commit()
+            record_audit('mcp_create_ioc', f'MCP/API key created IOC {ioc.id}')
+            return ioc.to_dict()
+        else:
+            raise ValueError('Invalid action')
+
+        ioc_type = (arguments.get('type') or ioc.type).strip()
+        ioc_value = (arguments.get('value') or ioc.value).strip()
+        if not IOC.is_valid_type(ioc_type):
+            raise ValueError('Invalid IOC type')
+        if not ioc_value:
+            raise ValueError('value is required')
+        if arguments.get('note_id') is not None:
+            target_note = Note.query.get(arguments['note_id'])
+            if not target_note:
+                raise LookupError('note_id not found')
+            ioc.note_id = target_note.id
+        ioc.type = ioc_type
+        ioc.value = ioc_value
+        if 'tags' in arguments:
+            ioc.tags = (arguments.get('tags') or '').strip() or None
+        db.session.commit()
+        record_audit('mcp_update_ioc', f'MCP/API key updated IOC {ioc_id}')
+        return ioc.to_dict()
+
+    if name == 'read_alerts':
+        with app.app_context():
+            status_filter = arguments.get('status')
+            alert_type = arguments.get('type')
+            limit = min(500, max(1, arguments.get('limit', 100)))
+            offset = max(0, arguments.get('offset', 0))
+            alert_query = Alert.query
+            event_query = Event.query
+            if status_filter:
+                alert_query = alert_query.filter(Alert.status == status_filter)
+                event_query = event_query.filter(Event.status == status_filter)
+            if alert_type:
+                alert_query = alert_query.filter(Alert.type == alert_type)
+                event_query = event_query.filter(Event.event_type == alert_type)
+            items = []
+            for alert in alert_query.order_by(Alert.created_at.desc()).all():
+                items.append({'source': 'ai_alert', 'id': alert.id, 'description': alert.description, 'type': alert.type, 'status': alert.status, 'created_at': alert.created_at.isoformat() if alert.created_at else None})
+            for event in event_query.order_by(Event.created_at.desc()).all():
+                items.append({'source': 'event', 'id': event.id, 'title': event.title, 'description': event.description, 'type': event.event_type, 'status': event.status, 'created_at': event.created_at.isoformat() if event.created_at else None})
+            items.sort(key=lambda item: item.get('created_at') or '', reverse=True)
+            return {'items': items[offset:offset + limit], 'total': len(items), 'offset': offset, 'limit': limit}
+
+    raise ValueError('Unknown tool')
+
+@app.route('/mcp', methods=['GET', 'POST', 'DELETE'])
+@require_api_key
+def mcp_endpoint():
+    if request.method == 'GET':
+        return jsonify({'name': 'Sylla MCP', 'protocol': '2025-03-26', 'transport': 'streamable-http', 'tools': [tool['name'] for tool in MCP_TOOLS]})
+    if request.method == 'DELETE':
+        return '', 204
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'jsonrpc': '2.0', 'id': None, 'error': {'code': '-32700', 'message': 'Parse error'}}), 400
+    request_id = payload.get('id')
+    method = payload.get('method')
+    params = payload.get('params') or {}
+    if method == 'notifications/initialized':
+        return '', 202
+    if method == 'initialize':
+        return jsonify({'jsonrpc': '2.0', 'id': request_id, 'result': {'protocolVersion': params.get('protocolVersion', '2025-03-26'), 'capabilities': {'tools': {'listChanged': False}}, 'serverInfo': {'name': 'Sylla MCP', 'version': '1.0.0'}}})
+    if method == 'ping':
+        return jsonify({'jsonrpc': '2.0', 'id': request_id, 'result': {}})
+    if method == 'tools/list':
+        return jsonify({'jsonrpc': '2.0', 'id': request_id, 'result': {'tools': MCP_TOOLS}})
+    if method == 'tools/call':
+        try:
+            result = mcp_call_tool(params.get('name'), params.get('arguments') or {})
+            return jsonify({'jsonrpc': '2.0', 'id': request_id, 'result': {'content': [{'type': 'text', 'text': json.dumps(result)}], 'structuredContent': result, 'isError': False}})
+        except (LookupError, ValueError, RuntimeError) as exc:
+            return jsonify({'jsonrpc': '2.0', 'id': request_id, 'result': {'content': [{'type': 'text', 'text': str(exc)}], 'isError': True}})
+    return jsonify({'jsonrpc': '2.0', 'id': request_id, 'error': {'code': -32601, 'message': 'Method not found'}}), 404
+
 
 @app.route('/api/events/<int:event_id>/resolve', methods=['POST'])
 @login_required
@@ -2546,6 +2900,16 @@ def ensure_defaults_on_startup():
     with app.app_context():
         print("[STARTUP] Creating database tables...")
         db.create_all()
+        try:
+            alert_columns = {column['name'] for column in inspect(db.engine).get_columns('alert')}
+            if 'status' not in alert_columns:
+                db.session.execute(text("ALTER TABLE alert ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'new'"))
+            if 'acknowledged_at' not in alert_columns:
+                db.session.execute(text("ALTER TABLE alert ADD COLUMN acknowledged_at DATETIME"))
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            print(f"[STARTUP] Alert table compatibility check skipped: {exc}")
         print("[STARTUP] Database tables created/verified")
 
         ensure_session_table()
